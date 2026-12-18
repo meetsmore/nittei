@@ -123,73 +123,13 @@ pub struct ScheduleRuleInterval {
 }
 
 impl ScheduleRuleInterval {
-    /// Creates an `EventInstance` if the given timerange exists within
-    /// that `Day` in the given timezone.
-    /// If it is possible to create a timerange that is smaller but
-    /// but still within the origin timerange then that timerange will be
-    /// returned.
+    /// Creates an `EventInstance` for this interval on `day` in the given timezone.
+    /// Wall-clock times that a DST change skips or repeats are resolved as described
+    /// on `local_to_utc`.
     pub fn to_event(&self, day: &Day, tzid: &Tz) -> Option<EventInstance> {
-        let mut start_hours = self.start.hours as u32;
-        let date = tzid
-            .with_ymd_and_hms(day.year, day.month, day.day, 0, 0, 0)
-            .unwrap();
-
-        // Try to find an hour in this day that is not invalid (DST) and greater than
-        // or equals to `self.start.hour`
-
-        let mut start_naive_time =
-            NaiveTime::from_hms_opt(start_hours, self.start.minutes as u32, 0);
-
-        let mut start = if let Some(start_naive_time) = start_naive_time {
-            date.with_time(start_naive_time)
-        } else {
-            LocalResult::None
-        };
-        while start_naive_time.is_none() || start.single().is_none() {
-            start_hours = (start_hours + 1) % 24;
-            // Minutes can be zero now
-            start_naive_time = NaiveTime::from_hms_opt(start_hours, self.start.minutes as u32, 0);
-            start = if let Some(start_naive_time) = start_naive_time {
-                date.with_time(start_naive_time)
-            } else {
-                LocalResult::None
-            };
-        }
-        let start = start.unwrap();
-        if self.start.hours as u32 > start.hour() {
-            // No valid start for this date
-            return None;
-        }
-
-        // Try to find an hour in this day that is not invalid (DST) and less than
-        // or equals to `self.end.hour`
-        let end_hours = self.end.hours as u32;
-
-        let mut end_naive_time = NaiveTime::from_hms_opt(end_hours, self.end.minutes as u32, 0);
-        let mut end = if let Some(end_naive_time) = end_naive_time {
-            date.with_time(end_naive_time)
-        } else {
-            LocalResult::None
-        };
-        while end_naive_time.is_none() || end.single().is_none() {
-            start_hours = if start_hours == 0 {
-                23
-            } else {
-                start_hours - 1
-            };
-
-            end_naive_time = NaiveTime::from_hms_opt(end_hours, self.end.minutes as u32, 0);
-            end = if let Some(end_naive_time) = end_naive_time {
-                date.with_time(end_naive_time)
-            } else {
-                LocalResult::None
-            };
-        }
-        let end = end.unwrap();
-        if end.hour() < self.end.hours as u32 {
-            // No valid end hours for this date
-            return None;
-        }
+        let date = NaiveDate::from_ymd_opt(day.year, day.month, day.day)?;
+        let start = local_to_utc(tzid, date, &self.start)?;
+        let end = local_to_utc(tzid, date, &self.end)?;
 
         // Start should not be greater than end
         if start > end {
@@ -198,9 +138,35 @@ impl ScheduleRuleInterval {
 
         Some(EventInstance {
             busy: false,
-            start_time: start.with_timezone(&chrono::Utc),
-            end_time: end.with_timezone(&chrono::Utc),
+            start_time: start,
+            end_time: end,
         })
+    }
+}
+
+/// Resolves a wall-clock time on `date` in `tzid` the way RFC 5545 (3.3.5) reads local
+/// times: a time that occurs twice (DST ends) means its first occurrence, and a time that
+/// does not exist (DST starts) is read with the UTC offset in force just before the gap.
+/// Returns `None` only for an hour/minute that is not a valid time of day.
+fn local_to_utc(tzid: &Tz, date: NaiveDate, time: &Time) -> Option<DateTime<chrono::Utc>> {
+    let hours = u32::try_from(time.hours).ok()?;
+    let minutes = u32::try_from(time.minutes).ok()?;
+    let naive = date.and_time(NaiveTime::from_hms_opt(hours, minutes, 0)?);
+    Some(resolve_local(tzid, naive).with_timezone(&chrono::Utc))
+}
+
+fn resolve_local(tzid: &Tz, naive: NaiveDateTime) -> DateTime<Tz> {
+    match tzid.from_local_datetime(&naive) {
+        LocalResult::Single(t) => t,
+        LocalResult::Ambiguous(first, _) => first,
+        LocalResult::None => {
+            // Offset before the gap: gaps are at most a few hours long and transitions are
+            // months apart, so the offset one day earlier is the one in force before it.
+            let before = tzid
+                .offset_from_utc_datetime(&(naive - Duration::days(1)))
+                .fix();
+            tzid.from_utc_datetime(&(naive - before))
+        }
     }
 }
 
@@ -329,9 +295,15 @@ impl Day {
         self.date(tzid).weekday()
     }
 
+    /// Start of this day in `tzid`. Some zones skip or repeat midnight when DST changes
+    /// (America/Santiago, Africa/Cairo, Asia/Beirut, America/Havana), so midnight is resolved
+    /// like any other local time instead of unwrapped.
     pub fn date(&self, tzid: &Tz) -> DateTime<Tz> {
-        tzid.with_ymd_and_hms(self.year, self.month, self.day, 0, 0, 0)
+        #[allow(clippy::unwrap_used)]
+        let naive = NaiveDate::from_ymd_opt(self.year, self.month, self.day)
             .unwrap()
+            .and_time(NaiveTime::MIN);
+        resolve_local(tzid, naive)
     }
 }
 
@@ -707,5 +679,84 @@ mod test {
         ); // 23:59
         assert_eq!(free[1].start_time, noon_utc);
         assert_eq!(free[1].end_time, timespan.end());
+    }
+
+    fn every_day(start: (i64, i64), end: (i64, i64)) -> Vec<ScheduleRule> {
+        [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+            Weekday::Sat,
+            Weekday::Sun,
+        ]
+        .into_iter()
+        .map(|wday| ScheduleRule {
+            intervals: vec![ScheduleRuleInterval {
+                start: Time {
+                    hours: start.0,
+                    minutes: start.1,
+                },
+                end: Time {
+                    hours: end.0,
+                    minutes: end.1,
+                },
+            }],
+            variant: ScheduleRuleVariant::WDay(wday),
+        })
+        .collect()
+    }
+
+    #[test]
+    fn schedule_freebusy_when_dst_skips_midnight() {
+        // America/Santiago skips 2026-09-06 00:00 (clocks go from 24:00 to 01:00)
+        let tz = chrono_tz::America::Santiago;
+        let mut schedule = Schedule::new(Default::default(), Default::default(), &tz);
+        schedule.rules = every_day((9, 0), (17, 0));
+        let timespan = TimeSpan::new(
+            Utc.with_ymd_and_hms(2026, 9, 6, 4, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 9, 7, 4, 0, 0).unwrap(),
+        );
+        let free = schedule.freebusy(timespan).inner();
+        assert_eq!(free.len(), 1);
+        assert_eq!(
+            free[0].start_time,
+            Utc.with_ymd_and_hms(2026, 9, 6, 12, 0, 0).unwrap()
+        );
+        assert_eq!(
+            free[0].end_time,
+            Utc.with_ymd_and_hms(2026, 9, 6, 20, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn schedule_freebusy_when_interval_ends_in_dst_gap_or_overlap() {
+        // Europe/Madrid: 02:00-03:00 does not exist on 2026-03-29 and happens twice on 2026-10-25
+        let tz = chrono_tz::Europe::Madrid;
+        let mut schedule = Schedule::new(Default::default(), Default::default(), &tz);
+        schedule.rules = every_day((0, 0), (2, 30));
+        let spring = schedule.freebusy(TimeSpan::new(
+            Utc.with_ymd_and_hms(2026, 3, 28, 23, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 29, 22, 0, 0).unwrap(),
+        ));
+        let spring = spring.inner();
+        assert_eq!(spring.len(), 1);
+        // 02:30 does not exist, so it is read with the winter offset (+01:00), 01:30 UTC
+        assert_eq!(
+            spring[0].end_time,
+            Utc.with_ymd_and_hms(2026, 3, 29, 1, 30, 0).unwrap()
+        );
+        let autumn = schedule.freebusy(TimeSpan::new(
+            Utc.with_ymd_and_hms(2026, 10, 24, 22, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 10, 25, 23, 0, 0).unwrap(),
+        ));
+        let autumn = autumn.inner();
+        assert_eq!(autumn.len(), 1);
+        // 02:30 happens twice, the first one (+02:00) is 00:30 UTC
+        assert_eq!(
+            autumn[0].end_time,
+            Utc.with_ymd_and_hms(2026, 10, 25, 0, 30, 0).unwrap()
+        );
     }
 }
